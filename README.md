@@ -1,11 +1,42 @@
-# noteSS v1.1.0
+# noteSS
 
-Ultra-light desktop app for fast text-note capture to [Memos](https://www.usememos.com/) API v1.
-Pure C, GTK 4, libcurl. No JSON libraries, no bloat — KISS.
+**Current version:** 1.1.0
 
-A compact floating window with a single text field and a Send button.
-Type, press `Ctrl+Enter`, the window closes — the note is already in Memos.
-If the server is unreachable, the note is saved locally and uploaded on the next start.
+Capturing a thought shouldn't mean opening a browser tab or booting an Electron
+shell. noteSS is a lightweight [Memos](https://www.usememos.com/) desktop
+client — a GTK4 Memos API v1 client for quick capture notes on Linux, built as
+a pure C libcurl note app and a non-Electron Memos client. Type, press
+`Ctrl+Enter`, the window closes: the note is already in Memos.
+
+## Why not Electron / Tauri / a browser tab?
+
+Electron and Tauri Memos clients bundle an entire webview runtime, and a
+browser tab costs hundreds of megabytes of RAM before you can type a word.
+noteSS is plain C11 + GTK4 + libcurl with no JSON library and no bundled
+Chromium, so it starts instantly, stays tiny, and keeps working offline
+through its local cache.
+
+## Key Features
+
+- Minimal GTK 4 window with autofocus: `Ctrl+Enter` sends, `Escape` closes.
+- Non-blocking UI — the HTTP POST runs in a background `pthread`, updates come
+  back via `g_idle_add`.
+- Offline cache under `$XDG_CACHE_HOME/noteSS`, uploaded oldest-first on the
+  next start.
+- XDG config with `chmod 600` and a friendly first-run setup window; manual
+  JSON escaping, zero extra dependencies.
+
+## Quick Start
+
+```sh
+git clone https://github.com/Traliran/notess
+cd notess
+make
+./notess
+```
+
+Optional install: `sudo make install` (→ `/usr/local/bin/notess`). Dependencies
+and the raw `gcc` one-liner are in [Build & Run](#build--run) below.
 
 ## Features
 
