@@ -8,7 +8,7 @@ client — a GTK4 Memos API v1 client for quick capture notes on Linux, built as
 a pure C libcurl note app and a non-Electron Memos client. Type, press
 `Ctrl+Enter`, the window closes: the note is already in Memos.
 
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/f330ad81-3143-4b22-b517-b5e7d67c784c" />
+<img width="1920" height="1080" alt="noteSS desktop application window for quickly capturing a Memos note" src="https://github.com/user-attachments/assets/f330ad81-3143-4b22-b517-b5e7d67c784c" />
 
 ## Why not Electron / Tauri / a browser tab?
 
@@ -61,11 +61,11 @@ Contributions are welcome. This repository does not include harness-specific fol
 
 AI assistance is accepted only when you use the `TSkRun` skill from [https://github.com/Traliran/tskrun](https://github.com/Traliran/tskrun). Changes made with AI without following `TSkRun` will not be accepted.
 
-In the pull request description, the **very first line** (right after the title/heading) must state that the patch was made with AI, followed by the `TSkRun` task report(s) (each strictly under 1000 tokens). If there were multiple AI tasks or runs, include **all** of them.
+In the pull request description, the **very first line** (right after the title/heading) must state that the patch was made with AI, followed by the `TSkRun` task report(s) (each strictly under 1000 tokens).
 
 ### Human Contributions
 
-If a human wrote the patch, state that on the **first line after the heading** in the pull request description, followed by a description from the human author. There are no strict formatting rules for human descriptions beyond that first line.
+If a human wrote the patch, state that on the **first line after the heading** in the pull request description, followed by a description from the human author. There are no strict formatting rules for human-authored patches.
 
 ---
 
@@ -165,5 +165,5 @@ See `LICENSE` for the full text. Contributions welcome.
 
 ### Where to get a Memos token:
 
-  > <img width="1166" height="619" alt="image" src="https://github.com/user-attachments/assets/751a1aa8-ae7b-4b47-80a1-1bb7e549246f" />
+  > <img width="1166" height="619" alt="Memos settings screen showing how to create an API access token" src="https://github.com/user-attachments/assets/751a1aa8-ae7b-4b47-80a1-1bb7e549246f" />
 
