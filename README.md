@@ -8,6 +8,8 @@ client — a GTK4 Memos API v1 client for quick capture notes on Linux, built as
 a pure C libcurl note app and a non-Electron Memos client. Type, press
 `Ctrl+Enter`, the window closes: the note is already in Memos.
 
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/f330ad81-3143-4b22-b517-b5e7d67c784c" />
+
 ## Why not Electron / Tauri / a browser tab?
 
 Electron and Tauri Memos clients bundle an entire webview runtime, and a
