@@ -135,9 +135,11 @@ Body: `{"content": "your text"}`.
 
 When a note has images, each image is uploaded first:
 
-- `POST {memos_url}/api/v1/attachments` with `multipart/form-data` and file field `file`.
-- The returned JSON `name` becomes a markdown link (`![filename](/file/attachments/...)`)
-  appended to the note content before the memo POST.
+- `POST {memos_url}/api/v1/attachments` with `Content-Type: application/json` and
+  body `{"filename": "...", "type": "image/png", "content": "<base64>"}`.
+- The returned JSON `name` and `filename` become a markdown link
+  (`![filename](/file/attachments/<id>/<filename>)`) appended to the note
+  content before the memo POST.
 
 ## Usage
 

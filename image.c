@@ -200,24 +200,28 @@ static size_t image_write_cb(char *ptr, size_t size, size_t nmemb, void *userdat
     return n;
 }
 
-// Extract the string value of the first "name" key from a JSON object.
-static char *image_json_extract_name(const char *json) {
-    if (json == NULL)
+// Extract a string field from a flat JSON object (e.g. "name", "filename").
+static char *image_json_extract_string(const char *json, const char *key) {
+    if (json == NULL || key == NULL)
         return NULL;
+    char *needle = g_strdup_printf("\"%s\"", key);
+    size_t nlen = strlen(needle);
     const char *p = json;
-    while ((p = strstr(p, "\"name\"")) != NULL) {
-        const char *q = p + strlen("\"name\"");
+    char *result = NULL;
+
+    while ((p = strstr(p, needle)) != NULL) {
+        const char *q = p + nlen;
         while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')
             q++;
         if (*q != ':') {
-            p += strlen("\"name\"");
+            p += nlen;
             continue;
         }
         q++;
         while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')
             q++;
         if (*q != '"') {
-            p += strlen("\"name\"");
+            p += nlen;
             continue;
         }
         q++;
@@ -236,13 +240,85 @@ static char *image_json_extract_name(const char *json) {
             }
             q++;
         }
-        if (*q != '"') {
+        if (*q == '"')
+            result = g_string_free(out, FALSE);
+        else
             g_string_free(out, TRUE);
-            return NULL;
-        }
-        return g_string_free(out, FALSE);
+        break;
     }
-    return NULL;
+
+    g_free(needle);
+    return result;
+}
+
+static const char *image_mime_type(const char *filename) {
+    static const struct {
+        const char *ext;
+        const char *mime;
+    } types[] = {
+        {".png", "image/png"},   {".jpg", "image/jpeg"},
+        {".jpeg", "image/jpeg"}, {".webp", "image/webp"},
+        {".gif", "image/gif"},   {".bmp", "image/bmp"},
+        {".tif", "image/tiff"},  {".tiff", "image/tiff"},
+    };
+    const char *dot = filename != NULL ? strrchr(filename, '.') : NULL;
+    if (dot != NULL) {
+        for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+            if (g_ascii_strcasecmp(dot, types[i].ext) == 0)
+                return types[i].mime;
+        }
+    }
+    return "application/octet-stream";
+}
+
+static void image_json_append_escaped(GString *out, const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        switch (*p) {
+        case '"': g_string_append(out, "\\\""); break;
+        case '\\': g_string_append(out, "\\\\"); break;
+        case '\n': g_string_append(out, "\\n"); break;
+        case '\r': g_string_append(out, "\\r"); break;
+        case '\t': g_string_append(out, "\\t"); break;
+        default:
+            if (*p < 0x20)
+                g_string_append_printf(out, "\\u%04x", *p);
+            else
+                g_string_append_c(out, (char)*p);
+            break;
+        }
+    }
+}
+
+static char *image_build_upload_json(const char *local_path, const char *filename,
+                                     char **error) {
+    GError *gerr = NULL;
+    char *content = NULL;
+    gsize len = 0;
+    if (!g_file_get_contents(local_path, &content, &len, &gerr)) {
+        char *msg = g_strdup_printf("Cannot read image file: %s",
+                                    gerr != NULL ? gerr->message : "unknown error");
+        image_set_error(error, msg);
+        g_free(msg);
+        g_clear_error(&gerr);
+        return NULL;
+    }
+
+    char *b64 = g_base64_encode((const guchar *)content, len);
+    g_free(content);
+    if (b64 == NULL) {
+        image_set_error(error, "Out of memory while encoding image.");
+        return NULL;
+    }
+
+    GString *json = g_string_new("{\"filename\":\"");
+    image_json_append_escaped(json, filename);
+    g_string_append(json, "\",\"type\":\"");
+    image_json_append_escaped(json, image_mime_type(filename));
+    g_string_append(json, "\",\"content\":\"");
+    g_string_append(json, b64);
+    g_string_append(json, "\"}");
+    g_free(b64);
+    return g_string_free(json, FALSE);
 }
 
 static char *image_alt_filename(const char *filename) {
@@ -257,6 +333,97 @@ static char *image_alt_filename(const char *filename) {
             *p = '_';
     }
     return alt;
+}
+
+static char *image_markdown_link(const char *name, const char *server_filename,
+                                 const char *fallback_filename) {
+    GString *url = g_string_new("/file/");
+    if (name[0] == '/') {
+        g_string_assign(url, "/file");
+        g_string_append(url, name);
+    } else if (g_str_has_prefix(name, "attachments/")) {
+        g_string_append(url, name);
+    } else {
+        g_string_append(url, "attachments/");
+        g_string_append(url, name);
+    }
+    if (server_filename != NULL && server_filename[0] != '\0') {
+        char *escaped = g_uri_escape_string(server_filename, NULL, FALSE);
+        g_string_append_c(url, '/');
+        g_string_append(url, escaped != NULL ? escaped : server_filename);
+        g_free(escaped);
+    }
+
+    char *alt = image_alt_filename(fallback_filename);
+    char *result = g_strdup_printf("![%s](%s)", alt, url->str);
+    g_free(alt);
+    g_string_free(url, TRUE);
+    return result;
+}
+
+static char *image_response_to_link(const char *json, const char *fallback_filename,
+                                    char **error) {
+    char *name = image_json_extract_string(json, "name");
+    char *server_filename = image_json_extract_string(json, "filename");
+    char *link = NULL;
+    if (name == NULL || name[0] == '\0') {
+        image_set_error(error, "Attachment response has no name.");
+    } else {
+        link = image_markdown_link(name, server_filename, fallback_filename);
+    }
+    g_free(name);
+    g_free(server_filename);
+    return link;
+}
+
+static char *image_http_status_message(long code, const char *body) {
+    if (body != NULL) {
+        while (*body == ' ' || *body == '\t' || *body == '\n' || *body == '\r')
+            body++;
+        if (*body != '\0') {
+            char *snippet = g_strndup(body, 300);
+            char *msg = g_strdup_printf("Attachment upload returned HTTP %ld: %s",
+                                        code, snippet);
+            g_free(snippet);
+            return msg;
+        }
+    }
+    return g_strdup_printf("Attachment upload returned HTTP %ld.", code);
+}
+
+static CURLcode image_post_json(const char *endpoint, const char *token,
+                                const char *json_body, ImageResp *resp,
+                                long *code_out, char *errbuf) {
+    *code_out = 0;
+    CURL *curl = curl_easy_init();
+    if (curl == NULL)
+        return CURLE_FAILED_INIT;
+
+    char *auth = g_strdup_printf("Authorization: Bearer %s", token);
+    struct curl_slist *headers = NULL;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "Expect:");
+    headers = curl_slist_append(headers, auth);
+
+    curl_easy_setopt(curl, CURLOPT_URL, endpoint);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_body);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, image_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, resp);
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, IMAGE_UPLOAD_TIMEOUT_SEC);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "noteSS/1.1.0");
+
+    CURLcode rc = curl_easy_perform(curl);
+    if (rc == CURLE_OK)
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, code_out);
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    g_free(auth);
+    return rc;
 }
 
 char *image_upload_file(const char *memos_url, const char *token,
@@ -277,91 +444,37 @@ char *image_upload_file(const char *memos_url, const char *token,
     char *endpoint = g_strconcat(base, "/api/v1/attachments", NULL);
     g_free(base);
 
-    CURL *curl = curl_easy_init();
-    if (curl == NULL) {
-        g_free(endpoint);
-        image_set_error(error, "Failed to init libcurl.");
-        return NULL;
-    }
-
-    char *auth = g_strdup_printf("Authorization: Bearer %s", token);
-    struct curl_slist *headers = NULL;
-    headers = curl_slist_append(headers, auth);
-
-    curl_mime *mime = curl_mime_init(curl);
-    curl_mimepart *part = curl_mime_addpart(mime);
-    CURLcode mrc = curl_mime_name(part, "file");
-    if (mrc == CURLE_OK)
-        mrc = curl_mime_filedata(part, local_path);
-    if (mrc == CURLE_OK)
-        mrc = curl_mime_filename(part, (filename != NULL && filename[0] != '\0')
-                                          ? filename : "image.png");
-    if (mrc != CURLE_OK) {
-        char *msg = g_strdup_printf("Cannot attach image file: %s",
-                                    curl_easy_strerror(mrc));
-        image_set_error(error, msg);
-        g_free(msg);
-        curl_mime_free(mime);
-        curl_slist_free_all(headers);
-        curl_easy_cleanup(curl);
-        g_free(auth);
+    const char *send_name = (filename != NULL && filename[0] != '\0')
+                                ? filename
+                                : "image.png";
+    char *json_body = image_build_upload_json(local_path, send_name, error);
+    if (json_body == NULL) {
         g_free(endpoint);
         return NULL;
     }
 
     ImageResp resp = {0};
     char errbuf[CURL_ERROR_SIZE] = {0};
-    curl_easy_setopt(curl, CURLOPT_URL, endpoint);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_MIMEPOST, mime);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, image_write_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
-    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, IMAGE_UPLOAD_TIMEOUT_SEC);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "noteSS/1.1.0");
-
-    CURLcode rc = curl_easy_perform(curl);
     long code = 0;
-    if (rc == CURLE_OK)
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    CURLcode rc = image_post_json(endpoint, token, json_body, &resp, &code, errbuf);
+    g_free(json_body);
 
     char *result = NULL;
     if (rc != CURLE_OK) {
-        char *msg = g_strdup_printf("%s", errbuf[0] != '\0' ? errbuf : curl_easy_strerror(rc));
+        char *msg = g_strdup(errbuf[0] != '\0' ? errbuf : curl_easy_strerror(rc));
         image_set_error(error, msg);
         g_free(msg);
     } else if (code != 200 && code != 201) {
-        char *msg = g_strdup_printf("Attachment upload returned HTTP %ld.", code);
+        char *msg = image_http_status_message(code, resp.data);
         image_set_error(error, msg);
         g_free(msg);
     } else {
-        char *name = image_json_extract_name(resp.data);
-        if (name == NULL || name[0] == '\0') {
-            image_set_error(error, "Attachment response has no name.");
-            g_free(name);
-        } else {
-            char *url = NULL;
-            if (g_str_has_prefix(name, "attachments/"))
-                url = g_strdup_printf("/file/%s", name);
-            else if (name[0] == '/')
-                url = g_strdup_printf("/file%s", name);
-            else
-                url = g_strdup_printf("/file/attachments/%s", name);
-
-            char *alt = image_alt_filename(filename != NULL ? filename : local_path);
-            result = g_strdup_printf("![%s](%s)", alt, url);
-            g_free(alt);
-            g_free(url);
-            g_free(name);
-        }
+        result = image_response_to_link(resp.data,
+                                        filename != NULL ? filename : local_path,
+                                        error);
     }
 
     g_free(resp.data);
-    curl_mime_free(mime);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-    g_free(auth);
     g_free(endpoint);
     return result;
 }

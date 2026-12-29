@@ -470,9 +470,11 @@ static gboolean on_send_done(gpointer data) {
         size_t pending = cache_pending_count();
         GtkWidget *dlg = close_dialog_new(
             res->window, GTK_MESSAGE_INFO,
-            "Server unavailable. Note saved locally (%zu pending).\n"
-            "It will be uploaded on the next start.",
-            pending);
+            "Could not send note; saved locally (%zu pending).\n"
+            "It will be uploaded on the next start.%s%s",
+            pending,
+            res->message != NULL ? "\n\n" : "",
+            res->message != NULL ? res->message : "");
         GApplication *gapp = g_application_get_default();
         if (gapp != NULL)
             g_signal_connect_swapped(dlg, "response", G_CALLBACK(g_application_quit), gapp);

@@ -380,7 +380,7 @@ static MockServer *mock_server_start(void) {
     s->requests = g_ptr_array_new_with_free_func(mock_request_free);
     pthread_mutex_init(&s->lock, NULL);
     s->attachment_status = 200;
-    s->attachment_body = g_strdup("{\"name\":\"attachments/fake.png\"}");
+    s->attachment_body = g_strdup("{\"name\":\"attachments/fake\",\"filename\":\"fake.png\"}");
     s->memo_status = 201;
     s->memo_body = g_strdup("{}");
     s->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -641,29 +641,31 @@ static void test_image_upload(void) {
     char *link = image_upload_file(url, "secret", png, "photo.png", &err);
     g_assert_null(err);
     g_assert_nonnull(link);
-    g_assert_cmpstr(link, ==, "![photo.png](/file/attachments/fake.png)");
+    g_assert_cmpstr(link, ==, "![photo.png](/file/attachments/fake/fake.png)");
     g_free(link);
     g_assert_cmpuint(mock_request_count(srv, "/api/v1/attachments"), ==, 1);
     MockRequest *r = mock_request_at(srv, 0);
     g_assert_cmpstr(r->method, ==, "POST");
     g_assert_cmpstr(r->path, ==, "/api/v1/attachments");
     g_assert_nonnull(strstr(r->headers, "Authorization: Bearer secret"));
-    g_assert_true(mock_strcasestr(r->headers, "multipart/form-data"));
-    g_assert_true(test_mem_contains(r->body, r->body_len, "name=\"file\""));
-    g_assert_true(test_mem_contains(r->body, r->body_len, "filename=\"photo.png\""));
-    const unsigned char png_magic[] = {0x89, 'P', 'N', 'G'};
-    g_assert_true(test_mem_contains(r->body, r->body_len, (const char *)png_magic));
+    g_assert_true(mock_strcasestr(r->headers, "content-type: application/json"));
+    g_assert_true(test_mem_contains(r->body, r->body_len, "\"filename\":\"photo.png\""));
+    g_assert_true(test_mem_contains(r->body, r->body_len, "\"type\":\"image/png\""));
+    g_assert_true(test_mem_contains(r->body, r->body_len,
+                                    "\"content\":\"iVBORw0KGgo"));
 
-    mock_set_response(srv, TRUE, 201, "{ \"name\" : \"abc.png\" }");
+    mock_set_response(srv, TRUE, 201,
+                      "{ \"name\" : \"attachments/abc\", \"filename\" : \"photo.png\" }");
     link = image_upload_file(url, "secret", png, "photo.png", &err);
     g_assert_null(err);
-    g_assert_cmpstr(link, ==, "![photo.png](/file/attachments/abc.png)");
+    g_assert_cmpstr(link, ==, "![photo.png](/file/attachments/abc/photo.png)");
     g_free(link);
 
-    mock_set_response(srv, TRUE, 200, "{\"name\":\"/attachments/x.png\"}");
+    mock_set_response(srv, TRUE, 200,
+                      "{\"name\":\"/attachments/x\",\"filename\":\"photo.png\"}");
     link = image_upload_file(url, "secret", png, "photo.png", &err);
     g_assert_null(err);
-    g_assert_cmpstr(link, ==, "![photo.png](/file/attachments/x.png)");
+    g_assert_cmpstr(link, ==, "![photo.png](/file/attachments/x/photo.png)");
     g_free(link);
 
     mock_reset_requests(srv);
@@ -673,7 +675,7 @@ static void test_image_upload(void) {
     g_assert_null(err);
     g_assert_nonnull(link);
     g_assert_cmpstr(link, ==,
-                    "![a.png](/file/attachments/x.png)\n![b.png](/file/attachments/x.png)");
+                    "![a.png](/file/attachments/x/photo.png)\n![b.png](/file/attachments/x/photo.png)");
     g_free(link);
     g_assert_cmpuint(mock_request_count(srv, "/api/v1/attachments"), ==, 2);
 
@@ -686,6 +688,7 @@ static void test_image_upload(void) {
     g_assert_null(image_upload_file(url, "secret", png, "photo.png", &err));
     g_assert_nonnull(err);
     g_assert_nonnull(strstr(err, "500"));
+    g_assert_nonnull(strstr(err, "upstream error"));
     g_free(err);
     err = NULL;
 
@@ -836,7 +839,7 @@ static void test_cache_images(void) {
     MockServer *srv = mock_server_start();
     char *url = mock_url(srv);
     char *endpoint = g_strconcat(url, "/api/v1/memos", NULL);
-    mock_set_response(srv, TRUE, 200, "{\"name\":\"attachments/uploaded.png\"}");
+    mock_set_response(srv, TRUE, 200, "{\"name\":\"attachments/uploaded\",\"filename\":\"uploaded.png\"}");
     mock_set_response(srv, FALSE, 201, "{}");
     cache_flush_sync(endpoint, "tok");
 
@@ -849,12 +852,13 @@ static void test_cache_images(void) {
     g_assert_cmpstr(r0->path, ==, "/api/v1/attachments");
     g_assert_cmpstr(r1->path, ==, "/api/v1/attachments");
     g_assert_cmpstr(r2->path, ==, "/api/v1/memos");
-    g_assert_true(test_mem_contains(r0->body, r0->body_len, "filename=\"one.png\""));
-    g_assert_true(test_mem_contains(r1->body, r1->body_len, "filename=\"two.jpg\""));
+    g_assert_true(test_mem_contains(r0->body, r0->body_len, "\"filename\":\"one.png\""));
+    g_assert_true(test_mem_contains(r1->body, r1->body_len, "\"filename\":\"two.jpg\""));
+    g_assert_true(test_mem_contains(r1->body, r1->body_len, "\"type\":\"image/jpeg\""));
     g_assert_true(test_mem_contains(r2->body, r2->body_len,
-                                    "![one.png](/file/attachments/uploaded.png)"));
+                                    "![one.png](/file/attachments/uploaded/uploaded.png)"));
     g_assert_true(test_mem_contains(r2->body, r2->body_len,
-                                    "![two.jpg](/file/attachments/uploaded.png)"));
+                                    "![two.jpg](/file/attachments/uploaded/uploaded.png)"));
     g_assert_false(test_mem_contains(r2->body, r2->body_len, "-img0"));
     g_assert_true(test_dir_is_empty(store));
     g_free(txt_path);
@@ -872,7 +876,7 @@ static void test_cache_images(void) {
     g_assert_cmpuint(mock_request_count(srv, "/api/v1/memos"), ==, 0);
 
     mock_reset_requests(srv);
-    mock_set_response(srv, TRUE, 200, "{\"name\":\"attachments/retry.png\"}");
+    mock_set_response(srv, TRUE, 200, "{\"name\":\"attachments/retry\",\"filename\":\"one.png\"}");
     cache_flush_sync(endpoint, "tok");
     g_assert_cmpuint(cache_pending_count(), ==, 0);
     g_assert_true(test_dir_is_empty(store));
@@ -881,13 +885,13 @@ static void test_cache_images(void) {
     g_assert_cmpint(cache_save_note_with_images("", one_path, one_name, 1), ==, 0);
     g_assert_cmpuint(cache_pending_count(), ==, 1);
     mock_reset_requests(srv);
-    mock_set_response(srv, TRUE, 200, "{\"name\":\"attachments/only.png\"}");
+    mock_set_response(srv, TRUE, 200, "{\"name\":\"attachments/only\",\"filename\":\"one.png\"}");
     cache_flush_sync(endpoint, "tok");
     g_assert_cmpuint(cache_pending_count(), ==, 0);
     MockRequest *only_memo = mock_request_at(srv, 1);
     g_assert_nonnull(only_memo);
     g_assert_true(test_mem_contains(only_memo->body, only_memo->body_len,
-                                    "![one.png](/file/attachments/only.png)"));
+                                    "![one.png](/file/attachments/only/one.png)"));
     g_assert_true(test_dir_is_empty(store));
 
     g_free(endpoint);
@@ -1049,7 +1053,7 @@ static void test_ui_preview_and_send(void) {
     MockServer *srv = mock_server_start();
     char *url = mock_url(srv);
     snprintf(t->ui.cfg.memos_url, sizeof(t->ui.cfg.memos_url), "%s", url);
-    mock_set_response(srv, TRUE, 200, "{\"name\":\"attachments/fake.png\"}");
+    mock_set_response(srv, TRUE, 200, "{\"name\":\"attachments/fake\",\"filename\":\"attached.png\"}");
     mock_set_response(srv, FALSE, 201, "{}");
 
     ImageItem *item3 = image_item_from_file(src, &err);
@@ -1068,14 +1072,14 @@ static void test_ui_preview_and_send(void) {
     g_assert_nonnull(memo);
     g_assert_true(test_mem_contains(memo->body, memo->body_len, "hello with image"));
     g_assert_true(test_mem_contains(memo->body, memo->body_len,
-                                    "![attached.png](/file/attachments/fake.png)"));
+                                    "![attached.png](/file/attachments/fake/attached.png)"));
     g_assert_cmpuint(cache_pending_count(), ==, 0);
     test_ui_free(t);
 
     // Offline fallback with image: memo POST fails, cache keeps note and image.
     TestUI *t2 = test_ui_new(url, "tok", TRUE);
     mock_reset_requests(srv);
-    mock_set_response(srv, TRUE, 200, "{\"name\":\"attachments/fake.png\"}");
+    mock_set_response(srv, TRUE, 200, "{\"name\":\"attachments/fake\",\"filename\":\"attached.png\"}");
     mock_set_response(srv, FALSE, 500, "down");
     ImageItem *item4 = image_item_from_file(src, &err);
     g_assert_nonnull(item4);
