@@ -21,10 +21,12 @@ through its local cache.
 ## Key Features
 
 - Minimal GTK 4 window with autofocus: `Ctrl+Enter` sends, `Escape` closes.
-- Non-blocking UI — the HTTP POST runs in a background `pthread`, updates come
+- Image attachments: **Attach** file picker, smart `Ctrl+V` paste, multiple
+  thumbnail previews with removal.
+- Non-blocking UI — HTTP POSTs run in a background `pthread`, updates come
   back via `g_idle_add`.
-- Offline cache under `$XDG_CACHE_HOME/noteSS`, uploaded oldest-first on the
-  next start.
+- Offline cache under `$XDG_CACHE_HOME/noteSS` for notes and images, uploaded
+  oldest-first on the next start.
 - XDG config with `chmod 600` and a friendly first-run setup window; manual
   JSON escaping, zero extra dependencies.
 
@@ -44,10 +46,16 @@ and the raw `gcc` one-liner are in [Build & Run](#build--run) below.
 
 - Minimal GTK 4 window (fixed size), autofocus on start.
 - `Ctrl+Enter` sends, `Escape` closes.
-- Non-blocking UI: HTTP POST runs in a background `pthread`, UI updates via `g_idle_add`.
-- Offline cache: failed notes are stored under `$XDG_CACHE_HOME/noteSS`
-  (fallback `~/.cache/noteSS`, `chmod 600`) and uploaded in the background
-  on the next start; each uploaded note is deleted from the cache.
+- Attach images with the **Attach** button or `Ctrl+V`: image clipboard contents
+  are attached, plain text still pastes normally.
+- Multiple images per note with thumbnail previews and per-image removal.
+- Images upload to Memos as attachments and are embedded in the note as
+  markdown links.
+- Non-blocking UI: HTTP requests run in a background `pthread`, UI updates via `g_idle_add`.
+- Offline cache: failed notes and their images are stored under
+  `$XDG_CACHE_HOME/noteSS` (fallback `~/.cache/noteSS`, `chmod 600`) and
+  uploaded in the background on the next start; each uploaded note and its
+  images are deleted from the cache.
 - XDG config with `chmod 600`; friendly GTK setup window on first run.
 - Manual safe JSON escaping (`"`, `\`, newlines, control chars) — no extra deps.
 
@@ -61,7 +69,7 @@ Contributions are welcome. This repository does not include harness-specific fol
 
 AI assistance is accepted only when you use the `TSkRun` skill from [https://github.com/Traliran/tskrun](https://github.com/Traliran/tskrun). Changes made with AI without following `TSkRun` will not be accepted.
 
-In the pull request description, the **very first line** (right after the title/heading) must state that the patch was made with AI, followed by the `TSkRun` task report(s) (each strictly under 1000 tokens).
+In the pull request description, the **very first line** (right after the title/heading) must state that the patch was made with AI, followed by the `TSkRun` task report(s) (each strictly under 1000 tokens). If there were multiple AI tasks or runs, include **all** of them.
 
 ### Human Contributions
 
@@ -89,7 +97,7 @@ make
 One-liner (same as the `Makefile` does):
 
 ```sh
-gcc main.c cache.c -o notess $(pkg-config --cflags --libs gtk4 libcurl) -lpthread
+gcc main.c cache.c image.c -o notess $(pkg-config --cflags --libs gtk4 libcurl) -lpthread
 ```
 
 Optional system install:
@@ -125,15 +133,24 @@ Requests go to `POST {memos_url}/api/v1/memos` with headers:
 
 Body: `{"content": "your text"}`.
 
+When a note has images, each image is uploaded first:
+
+- `POST {memos_url}/api/v1/attachments` with `multipart/form-data` and file field `file`.
+- The returned JSON `name` becomes a markdown link (`![filename](/file/attachments/...)`)
+  appended to the note content before the memo POST.
+
 ## Usage
 
 1. Run `./notess` (bind it to a global hotkey in your WM/DE for quick capture).
 2. Type the note.
-3. `Ctrl+Enter` or click **Send** — success closes the window silently.
-4. On network/server error the note is saved to the local cache and an info
-   dialog shows the pending count; the app closes and cached notes are
-   uploaded in the background on the next start.
-5. If even the local save fails, a message dialog shows the libcurl or server error text.
+3. Attach images with **Attach** (PNG/JPEG/WebP/GIF/BMP/TIFF) or `Ctrl+V` when
+   the clipboard contains an image. Thumbnails appear in the preview strip;
+   click `x` to remove an attachment.
+4. `Ctrl+Enter` or click **Send** — success closes the window silently.
+5. On network/server error the note and its images are saved to the local cache
+   and an info dialog shows the pending count; the app closes and cached notes
+   are uploaded in the background on the next start.
+6. If even the local save fails, a message dialog shows the libcurl or server error text.
 
 ## Offline cache
 
@@ -142,17 +159,39 @@ Cache path (XDG standard):
 - `$XDG_CACHE_HOME/noteSS`, fallback to `~/.cache/noteSS`
 
 Each unsent note is one plain-text file (`note-<epoch>-<pid>-<counter>.txt`,
-mode `600`). On every start noteSS uploads cached notes oldest-first in a
-background thread, and again right after the next successful send (the app
-would otherwise quit before the background upload finishes); each note that
-gets HTTP `200`/`201` is deleted from the cache, the rest stay for the next
-launch. No extra configuration needed.
+mode `600`). Attached images are copied next to it as
+`note-<epoch>-<pid>-<counter>-img<N>.<ext>` (mode `600`) and referenced in the
+note text by relative markdown links. On upload, noteSS uploads the images
+first, replaces relative links with server links, posts the note, and only
+after HTTP `200`/`201` deletes the note file and its image files. Notes whose
+upload fails stay in the cache for the next launch.
+
+On every start noteSS uploads cached notes oldest-first in a background thread,
+and again right after the next successful send (the app would otherwise quit
+before the background upload finishes). No extra configuration needed.
+
+## Testing
+
+Tests use GLib (already required by GTK) and a built-in POSIX mock HTTP server;
+no extra test dependencies are needed.
+
+```sh
+make test       # unit, cache, mock-server and GTK smoke tests
+make coverage   # run the same tests with gcov line/branch reports
+```
+
+GUI tests require a working display; without one they are skipped while the
+non-GUI tests still run.
 
 ## Project layout
 
-- `main.c` — app (config, UI, JSON, curl thread).
-- `cache.c` / `cache.h` — offline cache (local save, background upload, cleanup).
-- `Makefile` — `make`, `make clean`, `make install`.
+- `main.c` — app (config, UI, JSON, curl thread, attachment previews).
+- `image.c` / `image.h` — image loading, clipboard paste, preview textures,
+  Memos attachment upload.
+- `cache.c` / `cache.h` — offline cache (notes + images, background upload,
+  cleanup).
+- `tests/test_notess.c` — GLib tests and POSIX mock HTTP server.
+- `Makefile` — `make`, `make test`, `make coverage`, `make clean`, `make install`.
 - `LICENSE` — GNU GPLv3 license text.
 - `README.md` — this file.
 
