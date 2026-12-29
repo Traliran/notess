@@ -19,6 +19,14 @@
 // Save one note to the local cache. Returns 0 on success, -1 on error.
 int cache_save_note(const char *text);
 
+// Save one note with attached images. Image files are copied next to the
+// note text file and referenced by relative markdown links inside it.
+// Returns 0 on success, -1 on error.
+int cache_save_note_with_images(const char *text,
+                                const char *const *image_paths,
+                                const char *const *image_names,
+                                size_t count);
+
 // Number of notes currently waiting in the cache.
 size_t cache_pending_count(void);
 

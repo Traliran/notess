@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include "cache.h"
+#include "image.h"
 
 #define APP_ID "org.notess.app"
 #define CONFIG_REL_PATH "/noteSS/config.conf"
@@ -253,12 +254,28 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     return n;
 }
 
+static void free_image_arrays(char **paths, char **names, size_t count) {
+    if (paths != NULL) {
+        for (size_t i = 0; i < count; i++)
+            g_free(paths[i]);
+        g_free(paths);
+    }
+    if (names != NULL) {
+        for (size_t i = 0; i < count; i++)
+            g_free(names[i]);
+        g_free(names);
+    }
+}
+
 // Everything the worker thread needs (owned copies).
 typedef struct {
+    char *memos_url;
     char *endpoint;
     char *token;
-    char *json_body;
     char *text; // plain note text, kept for the offline cache fallback
+    char **image_paths;
+    char **image_names;
+    size_t image_count;
     GtkWindow *window; // reffed, for the completion callback
     GtkButton *send_button; // reffed
 } SendJob;
@@ -269,6 +286,9 @@ typedef struct {
     long http_code;
     char *message; // error text or server response
     char *text; // plain note text, saved to cache if sending failed
+    char **image_paths;
+    char **image_names;
+    size_t image_count;
     GtkWindow *window; // reffed
     GtkButton *send_button; // reffed
 } SendResult;
@@ -276,49 +296,86 @@ typedef struct {
 // Forward declaration: idle callback runs on the GTK main thread.
 static gboolean on_send_done(gpointer data);
 
+static void free_send_job_fields(SendJob *job) {
+    g_free(job->memos_url);
+    g_free(job->endpoint);
+    g_free(job->token);
+    g_free(job->text);
+    free_image_arrays(job->image_paths, job->image_names, job->image_count);
+    g_free(job);
+}
+
 static void *send_thread_func(void *arg) {
     SendJob *job = arg;
     SendResult *res = calloc(1, sizeof(*res));
     if (res == NULL) {
         g_object_unref(job->window);
         g_object_unref(job->send_button);
-        free(job->endpoint);
-        free(job->token);
-        free(job->json_body);
-        g_free(job->text);
-        free(job);
+        free_send_job_fields(job);
         return NULL;
     }
     res->window = job->window; // transfer refs
     res->send_button = job->send_button;
     res->text = job->text; // transfer text (freed on the main thread)
+    res->image_paths = job->image_paths;
+    res->image_names = job->image_names;
+    res->image_count = job->image_count;
+    job->text = NULL;
+    job->image_paths = NULL;
+    job->image_names = NULL;
     res->ok = FALSE;
     res->message = NULL;
 
-    CURL *curl = curl_easy_init();
-    if (curl == NULL) {
-        res->message = g_strdup("Failed to init libcurl.");
-        g_idle_add(on_send_done, res);
-        free(job->endpoint);
-        free(job->token);
-        free(job->json_body);
-        free(job);
-        return NULL;
-    }
-
+    char *json_body = NULL;
+    char *links = NULL;
+    CURL *curl = NULL;
     struct curl_slist *headers = NULL;
-    char auth[TOKEN_MAX + 32];
-    snprintf(auth, sizeof(auth), "Authorization: Bearer %s", job->token);
-    headers = curl_slist_append(headers, "Content-Type: application/json");
-    headers = curl_slist_append(headers, auth);
-
+    char *auth = NULL;
     RespBuf resp = {0};
     char errbuf[CURL_ERROR_SIZE] = {0};
+
+    if (res->image_count > 0) {
+        char *upload_err = NULL;
+        links = image_upload_all(job->memos_url, job->token,
+                                 (const char *const *)res->image_paths,
+                                 (const char *const *)res->image_names,
+                                 res->image_count, &upload_err);
+        if (links == NULL) {
+            res->message = upload_err != NULL ? upload_err
+                                              : g_strdup("Image upload failed.");
+            goto finish;
+        }
+    }
+
+    GString *combined = g_string_new(res->text != NULL ? res->text : "");
+    if (links != NULL && links[0] != '\0') {
+        if (combined->len > 0 && combined->str[combined->len - 1] != '\n')
+            g_string_append_c(combined, '\n');
+        g_string_append(combined, links);
+    }
+    g_free(links);
+    links = NULL;
+    json_body = json_build_memo(combined->str);
+    g_string_free(combined, TRUE);
+    if (json_body == NULL) {
+        res->message = g_strdup("Out of memory while building the request.");
+        goto finish;
+    }
+
+    curl = curl_easy_init();
+    if (curl == NULL) {
+        res->message = g_strdup("Failed to init libcurl.");
+        goto finish;
+    }
+
+    auth = g_strdup_printf("Authorization: Bearer %s", job->token);
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, auth);
 
     curl_easy_setopt(curl, CURLOPT_URL, job->endpoint);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, job->json_body);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_body);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp);
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
@@ -352,13 +409,18 @@ static void *send_thread_func(void *arg) {
     if (res->ok)
         cache_flush_sync(job->endpoint, job->token);
 
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
+finish:
+    g_free(links);
+    if (headers != NULL)
+        curl_slist_free_all(headers);
+    if (curl != NULL)
+        curl_easy_cleanup(curl);
     free(resp.data);
-
-    free(job->endpoint);
-    free(job->token);
-    free(job->json_body);
+    g_free(auth);
+    free(json_body);
+    g_free(job->memos_url);
+    g_free(job->endpoint);
+    g_free(job->token);
     free(job);
 
     g_idle_add(on_send_done, res); // back to the main thread
@@ -400,7 +462,11 @@ static gboolean on_send_done(gpointer data) {
             g_application_quit(gapp);
         else
             gtk_window_close(res->window);
-    } else if (res->text != NULL && cache_save_note(res->text) == 0) {
+    } else if (res->text != NULL &&
+               cache_save_note_with_images(res->text,
+                                           (const char *const *)res->image_paths,
+                                           (const char *const *)res->image_names,
+                                           res->image_count) == 0) {
         size_t pending = cache_pending_count();
         GtkWidget *dlg = close_dialog_new(
             res->window, GTK_MESSAGE_INFO,
@@ -412,10 +478,18 @@ static gboolean on_send_done(gpointer data) {
             g_signal_connect_swapped(dlg, "response", G_CALLBACK(g_application_quit), gapp);
         gtk_window_present(GTK_WINDOW(dlg));
     } else {
-        GtkWidget *dlg = close_dialog_new(
-            res->window, GTK_MESSAGE_ERROR,
-            "Failed to send note (HTTP %ld).\n%s", res->http_code,
-            res->message != NULL ? res->message : "Unknown error.");
+        GtkWidget *dlg;
+        if (res->http_code > 0) {
+            dlg = close_dialog_new(
+                res->window, GTK_MESSAGE_ERROR,
+                "Failed to send note (HTTP %ld).\n%s", res->http_code,
+                res->message != NULL ? res->message : "Unknown error.");
+        } else {
+            dlg = close_dialog_new(
+                res->window, GTK_MESSAGE_ERROR,
+                "Failed to send note.\n%s",
+                res->message != NULL ? res->message : "Unknown error.");
+        }
         gtk_window_present(GTK_WINDOW(dlg));
     }
 
@@ -423,6 +497,7 @@ static gboolean on_send_done(gpointer data) {
     g_object_unref(res->send_button);
     g_free(res->message);
     g_free(res->text);
+    free_image_arrays(res->image_paths, res->image_names, res->image_count);
     free(res);
     return G_SOURCE_REMOVE;
 }
@@ -436,8 +511,110 @@ typedef struct {
     GtkWindow *window;
     GtkTextView *text_view;
     GtkButton *send_button;
+    GtkButton *attach_button;
+    GtkWidget *preview_box;
+    GtkWidget *preview_scroll;
+    GPtrArray *attachments; // UiAttachment*
     AppConfig cfg;
 } MainUI;
+
+typedef struct {
+    MainUI *ui;
+    ImageItem *item;
+    GtkWidget *row;
+} UiAttachment;
+
+static void update_preview_visibility(MainUI *ui) {
+    if (ui->preview_scroll != NULL)
+        gtk_widget_set_visible(ui->preview_scroll,
+                               ui->attachments != NULL && ui->attachments->len > 0);
+}
+
+static void on_remove_attachment(GtkButton *btn, gpointer data) {
+    (void)btn;
+    UiAttachment *ua = data;
+    MainUI *ui = ua->ui;
+    for (guint i = 0; i < ui->attachments->len; i++) {
+        if (g_ptr_array_index(ui->attachments, i) == ua) {
+            g_ptr_array_remove_index(ui->attachments, i);
+            break;
+        }
+    }
+    if (ua->row != NULL)
+        gtk_box_remove(GTK_BOX(ui->preview_box), ua->row);
+    image_item_free(ua->item);
+    g_free(ua);
+    update_preview_visibility(ui);
+}
+
+static void add_attachment(MainUI *ui, ImageItem *item) {
+    if (ui == NULL || item == NULL) {
+        if (item != NULL)
+            image_item_free(item);
+        return;
+    }
+
+    GdkTexture *texture = image_item_get_texture(item);
+    if (texture == NULL) {
+        image_item_free(item);
+        return;
+    }
+
+    UiAttachment *ua = g_new0(UiAttachment, 1);
+    ua->ui = ui;
+    ua->item = item;
+
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    GtkWidget *picture = gtk_picture_new_for_paintable(GDK_PAINTABLE(texture));
+    gtk_picture_set_content_fit(GTK_PICTURE(picture), GTK_CONTENT_FIT_CONTAIN);
+    gtk_widget_set_size_request(picture, 72, 72);
+    gtk_box_append(GTK_BOX(row), picture);
+
+    GtkWidget *remove = gtk_button_new_with_label("x");
+    gtk_widget_set_tooltip_text(remove, "Remove image");
+    g_signal_connect(remove, "clicked", G_CALLBACK(on_remove_attachment), ua);
+    gtk_box_append(GTK_BOX(row), remove);
+
+    ua->row = row;
+    gtk_box_append(GTK_BOX(ui->preview_box), row);
+    g_ptr_array_add(ui->attachments, ua);
+    update_preview_visibility(ui);
+}
+
+static void on_main_window_destroy(GtkWindow *win, gpointer data) {
+    MainUI *ui = data;
+    g_object_set_data(G_OBJECT(win), "notess-ui", NULL);
+    if (ui->attachments != NULL) {
+        for (guint i = 0; i < ui->attachments->len; i++) {
+            UiAttachment *ua = g_ptr_array_index(ui->attachments, i);
+            image_item_free(ua->item);
+            g_free(ua);
+        }
+        g_ptr_array_free(ui->attachments, TRUE);
+    }
+    g_free(ui);
+}
+
+typedef struct {
+    GtkWindow *window; // reffed until the main thread callback returns
+} ClipboardCtx;
+
+static void on_clipboard_image(ImageItem *item, const char *error, void *data) {
+    ClipboardCtx *ctx = data;
+    MainUI *ui = g_object_get_data(G_OBJECT(ctx->window), "notess-ui");
+    if (item != NULL && ui != NULL)
+        add_attachment(ui, item);
+    else if (item != NULL)
+        image_item_free(item);
+
+    if (error != NULL && ui != NULL) {
+        GtkWidget *dlg = close_dialog_new(ui->window, GTK_MESSAGE_WARNING,
+                                          "Could not paste image.\n%s", error);
+        gtk_window_present(GTK_WINDOW(dlg));
+    }
+    g_object_unref(ctx->window);
+    g_free(ctx);
+}
 
 // Start the background POST. Reads text, validates, disables the button.
 static void submit_note(MainUI *ui) {
@@ -449,7 +626,8 @@ static void submit_note(MainUI *ui) {
         return;
 
     char *text = trim(raw);
-    if (text[0] == '\0') {
+    size_t image_count = ui->attachments != NULL ? ui->attachments->len : 0;
+    if (text[0] == '\0' && image_count == 0) {
         gtk_widget_grab_focus(GTK_WIDGET(ui->text_view));
         g_free(raw);
         return;
@@ -460,39 +638,42 @@ static void submit_note(MainUI *ui) {
     char endpoint[URL_MAX + 32];
     snprintf(endpoint, sizeof(endpoint), "%s/api/v1/memos", ui->cfg.memos_url);
 
-    char *json_body = json_build_memo(text);
     // Copy first: text points inside raw, which is freed below.
     char *text_copy = g_strdup(text); // plain text, cached if the server is down
     g_free(raw);
-    if (json_body == NULL) {
-        g_free(text_copy);
-        GtkWidget *dlg = close_dialog_new(ui->window, GTK_MESSAGE_ERROR,
-                                          "Out of memory while building the request.");
-        gtk_window_present(GTK_WINDOW(dlg));
-        return;
+
+    char **image_paths = NULL;
+    char **image_names = NULL;
+    if (image_count > 0) {
+        image_paths = g_new0(char *, image_count);
+        image_names = g_new0(char *, image_count);
+        for (size_t i = 0; i < image_count; i++) {
+            UiAttachment *ua = g_ptr_array_index(ui->attachments, i);
+            image_paths[i] = g_strdup(image_item_get_path(ua->item));
+            image_names[i] = g_strdup(image_item_get_filename(ua->item));
+        }
     }
 
-    SendJob *job = malloc(sizeof(*job));
+    SendJob *job = calloc(1, sizeof(*job));
     if (job == NULL) {
-        free(json_body);
+        free_image_arrays(image_paths, image_names, image_count);
         g_free(text_copy);
         return;
     }
+    job->memos_url = g_strdup(ui->cfg.memos_url);
     job->endpoint = g_strdup(endpoint);
     job->token = g_strdup(ui->cfg.access_token);
-    job->json_body = json_body; // malloc'd, freed by the worker
     job->text = text_copy;
+    job->image_paths = image_paths;
+    job->image_names = image_names;
+    job->image_count = image_count;
     job->window = g_object_ref(ui->window);
     job->send_button = g_object_ref(ui->send_button);
-    if (job->text == NULL) {
+
+    if (job->memos_url == NULL || job->endpoint == NULL || job->token == NULL) {
         g_object_unref(job->window);
         g_object_unref(job->send_button);
-        g_free(job->endpoint);
-        g_free(job->token);
-        free(job->json_body);
-        free(job);
-        gtk_widget_set_sensitive(GTK_WIDGET(ui->send_button), TRUE);
-        gtk_button_set_label(ui->send_button, "Send");
+        free_send_job_fields(job);
         return;
     }
 
@@ -508,11 +689,7 @@ static void submit_note(MainUI *ui) {
         pthread_attr_destroy(&attr);
         g_object_unref(job->window);
         g_object_unref(job->send_button);
-        g_free(job->endpoint);
-        g_free(job->token);
-        free(job->json_body);
-        g_free(job->text);
-        free(job);
+        free_send_job_fields(job);
         gtk_widget_set_sensitive(GTK_WIDGET(ui->send_button), TRUE);
         gtk_button_set_label(ui->send_button, "Send");
         GtkWidget *dlg = close_dialog_new(ui->window, GTK_MESSAGE_ERROR,
@@ -523,7 +700,7 @@ static void submit_note(MainUI *ui) {
     pthread_attr_destroy(&attr);
 }
 
-// Key handling: Ctrl+Enter sends, Escape closes.
+// Key handling: Ctrl+Enter sends, Ctrl+V pastes images, Escape closes.
 static gboolean on_text_key_pressed(GtkEventControllerKey *ctl, guint keyval,
                                     guint keycode, GdkModifierType state, gpointer data) {
     (void)ctl;
@@ -539,7 +716,78 @@ static gboolean on_text_key_pressed(GtkEventControllerKey *ctl, guint keyval,
         submit_note(ui);
         return TRUE;
     }
+    if ((state & GDK_CONTROL_MASK) &&
+        (keyval == GDK_KEY_v || keyval == GDK_KEY_V) &&
+        image_clipboard_has_image(GTK_WIDGET(ui->text_view))) {
+        ClipboardCtx *ctx = g_new0(ClipboardCtx, 1);
+        ctx->window = g_object_ref(ui->window);
+        image_clipboard_read_async(GTK_WIDGET(ui->text_view), on_clipboard_image, ctx);
+        return TRUE;
+    }
     return FALSE;
+}
+
+typedef struct {
+    GtkWindow *window; // reffed until the main thread callback returns
+} FileDialogCtx;
+
+static void on_file_dialog_open(GObject *source, GAsyncResult *res, gpointer data) {
+    FileDialogCtx *ctx = data;
+    GError *gerr = NULL;
+    GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(source), res, &gerr);
+    MainUI *ui = g_object_get_data(G_OBJECT(ctx->window), "notess-ui");
+
+    if (file != NULL) {
+        char *path = g_file_get_path(file);
+        char *err = NULL;
+        ImageItem *item = path != NULL ? image_item_from_file(path, &err) : NULL;
+        if (path == NULL)
+            err = g_strdup("Unsupported file location.");
+        if (item != NULL && ui != NULL) {
+            add_attachment(ui, item);
+        } else {
+            if (item != NULL)
+                image_item_free(item);
+            if (ui != NULL) {
+                GtkWidget *dlg = close_dialog_new(ui->window, GTK_MESSAGE_WARNING,
+                                                  "Could not attach image.\n%s",
+                                                  err != NULL ? err : "Unknown error.");
+                gtk_window_present(GTK_WINDOW(dlg));
+            }
+        }
+        g_free(err);
+        g_free(path);
+        g_object_unref(file);
+    }
+    g_clear_error(&gerr);
+    g_object_unref(ctx->window);
+    g_free(ctx);
+}
+
+static void on_attach_clicked(GtkButton *btn, gpointer data) {
+    (void)btn;
+    MainUI *ui = data;
+    GtkFileDialog *dialog = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dialog, "Attach Image");
+
+    GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+    GtkFileFilter *filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "Images");
+    static const char *const mimes[] = {
+        "image/png", "image/jpeg", "image/webp", "image/gif",
+        "image/bmp", "image/tiff", NULL
+    };
+    for (size_t i = 0; mimes[i] != NULL; i++)
+        gtk_file_filter_add_mime_type(filter, mimes[i]);
+    g_list_store_append(filters, filter);
+    g_object_unref(filter);
+    gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+    g_object_unref(filters);
+
+    FileDialogCtx *ctx = g_new0(FileDialogCtx, 1);
+    ctx->window = g_object_ref(ui->window);
+    gtk_file_dialog_open(dialog, ui->window, NULL, on_file_dialog_open, ctx);
+    g_object_unref(dialog);
 }
 
 // Hint restore after the startup cache flush. The label is reffed, so the
@@ -564,9 +812,10 @@ static void build_main_window(GtkApplication *app, const AppConfig *cfg) {
     ui->app = app;
     ui->cfg = *cfg;
 
+    ui->attachments = g_ptr_array_new();
     ui->window = GTK_WINDOW(gtk_application_window_new(app));
     gtk_window_set_title(ui->window, "noteSS");
-    gtk_window_set_default_size(ui->window, 420, 260);
+    gtk_window_set_default_size(ui->window, 480, 380);
     gtk_window_set_resizable(ui->window, FALSE);
 
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -590,7 +839,17 @@ static void build_main_window(GtkApplication *app, const AppConfig *cfg) {
     g_signal_connect(key, "key-pressed", G_CALLBACK(on_text_key_pressed), ui);
     gtk_widget_add_controller(GTK_WIDGET(ui->text_view), key);
 
-    // Bottom row: hint on the left, Send button on the right.
+    // Preview strip for attached images (hidden while there are none).
+    ui->preview_scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(ui->preview_scroll),
+                                   GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER);
+    gtk_widget_set_size_request(ui->preview_scroll, -1, 96);
+    ui->preview_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(ui->preview_scroll), ui->preview_box);
+    gtk_widget_set_visible(ui->preview_scroll, FALSE);
+    gtk_box_append(GTK_BOX(box), ui->preview_scroll);
+
+    // Bottom row: hint on the left, Attach and Send buttons on the right.
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_box_append(GTK_BOX(box), row);
 
@@ -600,13 +859,19 @@ static void build_main_window(GtkApplication *app, const AppConfig *cfg) {
     gtk_widget_set_hexpand(hint, TRUE);
     gtk_box_append(GTK_BOX(row), hint);
 
+    ui->attach_button = GTK_BUTTON(gtk_button_new_with_label("Attach"));
+    gtk_widget_set_tooltip_text(GTK_WIDGET(ui->attach_button), "Attach image");
+    gtk_box_append(GTK_BOX(row), GTK_WIDGET(ui->attach_button));
+    g_signal_connect(ui->attach_button, "clicked", G_CALLBACK(on_attach_clicked), ui);
+
     ui->send_button = GTK_BUTTON(gtk_button_new_with_label("Send"));
     gtk_widget_set_halign(GTK_WIDGET(ui->send_button), GTK_ALIGN_END);
     gtk_box_append(GTK_BOX(row), GTK_WIDGET(ui->send_button));
     g_signal_connect_swapped(ui->send_button, "clicked", G_CALLBACK(submit_note), ui);
 
-    // Free UI struct when the window is destroyed.
-    g_signal_connect_data(ui->window, "destroy", G_CALLBACK(g_free), ui, NULL, G_CONNECT_SWAPPED);
+    // Free UI struct (and attachment items) when the window is destroyed.
+    g_object_set_data(G_OBJECT(ui->window), "notess-ui", ui);
+    g_signal_connect(ui->window, "destroy", G_CALLBACK(on_main_window_destroy), ui);
 
     // Offline cache: upload notes saved while the server was unreachable.
     // Successfully uploaded notes are deleted from the cache; the rest

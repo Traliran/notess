@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "cache.h"
+#include "image.h"
 
 #include <curl/curl.h>
 #include <dirent.h>
@@ -19,12 +20,13 @@
 
 #define CACHE_SUBDIR "/noteSS"
 #define CACHE_SUFFIX ".txt"
-#define CACHE_TEXT_MAX (64 * 1024)
+#define CACHE_TEXT_MAX (256 * 1024)
 #define FLUSH_TIMEOUT_SEC 5L // fail fast, same as the foreground send timeout
 
 // Serializes blocking flushes: the startup background flush and the
 // post-send flush in main.c may otherwise upload the same file twice.
 static pthread_mutex_t flush_mutex = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int cache_note_counter = 0;
 
 static gint cmp_filenames(gconstpointer a, gconstpointer b);
 
@@ -65,10 +67,9 @@ int cache_save_note(const char *text) {
     cache_ensure_dir(dir);
 
     // Unique name: note-<epoch>-<pid>-<counter>.txt
-    static unsigned int counter = 0;
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/note-%ld-%d-%u%s", dir, (long)time(NULL),
-             (int)getpid(), counter++, CACHE_SUFFIX);
+             (int)getpid(), cache_note_counter++, CACHE_SUFFIX);
     g_free(dir);
 
     FILE *f = fopen(path, "w");
@@ -85,6 +86,154 @@ int cache_save_note(const char *text) {
     }
     chmod(path, 0600);
     return 0;
+}
+
+static const char *cache_image_ext(const char *name) {
+    static const char *const allowed[] = {
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", NULL
+    };
+    if (name == NULL)
+        return ".png";
+    const char *dot = strrchr(name, '.');
+    if (dot == NULL)
+        return ".png";
+    for (size_t i = 0; allowed[i] != NULL; i++) {
+        if (g_ascii_strcasecmp(dot, allowed[i]) == 0)
+            return allowed[i];
+    }
+    return ".png";
+}
+
+static int cache_copy_file(const char *src_path, const char *dst_path) {
+    FILE *src = fopen(src_path, "rb");
+    if (src == NULL)
+        return -1;
+    FILE *dst = fopen(dst_path, "wb");
+    if (dst == NULL) {
+        fclose(src);
+        return -1;
+    }
+    char buf[8192];
+    int ok = 1;
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), src)) > 0) {
+        if (fwrite(buf, 1, n, dst) != n) {
+            ok = 0;
+            break;
+        }
+    }
+    if (ferror(src))
+        ok = 0;
+    fclose(src);
+    if (fclose(dst) != 0)
+        ok = 0;
+    if (!ok) {
+        unlink(dst_path);
+        return -1;
+    }
+    chmod(dst_path, 0600);
+    return 0;
+}
+
+static char *cache_alt_name(const char *name, const char *path) {
+    const char *src = (name != NULL && name[0] != '\0') ? name : path;
+    if (src == NULL || src[0] == '\0')
+        src = "image.png";
+    char *alt = g_path_get_basename(src);
+    if (alt == NULL || alt[0] == '\0') {
+        g_free(alt);
+        alt = g_strdup("image.png");
+    }
+    for (char *p = alt; *p != '\0'; p++) {
+        if (*p == ']' || *p == '[' || *p == '\n' || *p == '\r')
+            *p = '_';
+    }
+    return alt;
+}
+
+int cache_save_note_with_images(const char *text,
+                                const char *const *image_paths,
+                                const char *const *image_names,
+                                size_t count) {
+    if (count == 0)
+        return cache_save_note(text);
+    if (image_paths == NULL)
+        return -1;
+    if (text == NULL)
+        text = "";
+    for (size_t i = 0; i < count; i++) {
+        if (image_paths[i] == NULL || image_paths[i][0] == '\0')
+            return -1;
+    }
+
+    char *dir = cache_dir_path();
+    if (dir == NULL)
+        return -1;
+    cache_ensure_dir(dir);
+
+    char base[128];
+    snprintf(base, sizeof(base), "note-%ld-%d-%u", (long)time(NULL),
+             (int)getpid(), cache_note_counter++);
+
+    char **copied = g_new0(char *, count);
+    int failed = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char *name = image_names != NULL ? image_names[i] : image_paths[i];
+        const char *ext = cache_image_ext(name);
+        copied[i] = g_strdup_printf("%s/%s-img%zu%s", dir, base, i, ext);
+        if (cache_copy_file(image_paths[i], copied[i]) != 0) {
+            failed = 1;
+            break;
+        }
+    }
+
+    GString *content = NULL;
+    char *note_path = NULL;
+    if (!failed) {
+        content = g_string_new(text);
+        for (size_t i = 0; i < count; i++) {
+            char *alt = cache_alt_name(image_names != NULL ? image_names[i] : NULL,
+                                       image_paths[i]);
+            const char *rel = strrchr(copied[i], '/');
+            rel = rel != NULL ? rel + 1 : copied[i];
+            if (content->len > 0 && content->str[content->len - 1] != '\n')
+                g_string_append_c(content, '\n');
+            g_string_append_printf(content, "![%s](%s)", alt, rel);
+            g_free(alt);
+        }
+        note_path = g_strdup_printf("%s/%s%s", dir, base, CACHE_SUFFIX);
+        FILE *f = fopen(note_path, "w");
+        if (f == NULL) {
+            failed = 1;
+        } else {
+            size_t len = content->len;
+            size_t written = fwrite(content->str, 1, len, f);
+            if (fclose(f) != 0 || written != len) {
+                unlink(note_path);
+                failed = 1;
+            } else {
+                chmod(note_path, 0600);
+            }
+        }
+    }
+
+    if (failed) {
+        for (size_t i = 0; i < count; i++) {
+            if (copied[i] != NULL)
+                unlink(copied[i]);
+        }
+        if (note_path != NULL)
+            unlink(note_path);
+    }
+
+    if (content != NULL)
+        g_string_free(content, TRUE);
+    g_free(note_path);
+    for (size_t i = 0; i < count; i++)
+        g_free(copied[i]);
+    g_free(copied);
+    g_free(dir);
+    return failed ? -1 : 0;
 }
 
 // Collect full paths of cached notes, sorted oldest-first (by name).
@@ -270,6 +419,88 @@ static gboolean flush_done_idle(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
+static char *cache_base_url(const char *endpoint) {
+    const char *suffix = "/api/v1/memos";
+    size_t elen = strlen(endpoint);
+    size_t slen = strlen(suffix);
+    if (elen >= slen && strcmp(endpoint + elen - slen, suffix) == 0)
+        return g_strndup(endpoint, elen - slen);
+    return g_strdup(endpoint);
+}
+
+// Replace relative markdown image links with uploaded Memos links.
+// Appends local image paths that were uploaded to used_files.
+static gboolean cache_rewrite_images(const char *dir, const char *text,
+                                     const char *base_url, const char *token,
+                                     char **out_text, GPtrArray *used_files) {
+    GString *out = g_string_new(NULL);
+    const char *p = text;
+    *out_text = NULL;
+
+    while (*p != '\0') {
+        const char *start = strstr(p, "![");
+        if (start == NULL) {
+            g_string_append(out, p);
+            break;
+        }
+        g_string_append_len(out, p, start - p);
+
+        const char *rb = strchr(start + 2, ']');
+        if (rb == NULL || rb[1] != '(') {
+            g_string_append_c(out, '!');
+            p = start + 1;
+            continue;
+        }
+        const char *rp = strchr(rb + 2, ')');
+        if (rp == NULL) {
+            g_string_append(out, start);
+            break;
+        }
+
+        char *alt = g_strndup(start + 2, (gsize)(rb - (start + 2)));
+        char *target = g_strndup(rb + 2, (gsize)(rp - (rb + 2)));
+        gboolean relative = target[0] != '\0' && target[0] != '/' &&
+                            strchr(target, '/') == NULL &&
+                            strchr(target, '\\') == NULL &&
+                            strchr(target, ':') == NULL;
+
+        char *link = NULL;
+        gboolean ok = TRUE;
+        if (relative) {
+            char *local = g_build_filename(dir, target, NULL);
+            if (g_file_test(local, G_FILE_TEST_IS_REGULAR)) {
+                char *err = NULL;
+                const char *fname = (alt != NULL && alt[0] != '\0') ? alt : target;
+                link = image_upload_file(base_url, token, local, fname, &err);
+                if (link == NULL) {
+                    g_free(err);
+                    ok = FALSE;
+                } else {
+                    g_ptr_array_add(used_files, g_strdup(local));
+                }
+            }
+            g_free(local);
+        }
+        if (!ok) {
+            g_free(alt);
+            g_free(target);
+            g_string_free(out, TRUE);
+            return FALSE;
+        }
+        if (link != NULL)
+            g_string_append(out, link);
+        else
+            g_string_append_len(out, start, (gsize)(rp + 1 - start));
+        g_free(link);
+        g_free(alt);
+        g_free(target);
+        p = rp + 1;
+    }
+
+    *out_text = g_string_free(out, FALSE);
+    return TRUE;
+}
+
 // Upload every cached note in order; delete each file on success.
 // Failures are left in the cache for the next launch.
 void cache_flush_sync(const char *endpoint, const char *token) {
@@ -279,14 +510,26 @@ void cache_flush_sync(const char *endpoint, const char *token) {
     pthread_mutex_lock(&flush_mutex);
     char **files = cache_list_files();
     if (files != NULL) {
+        char *base_url = cache_base_url(endpoint);
         for (size_t i = 0; files[i] != NULL; i++) {
             char *text = cache_read_file(files[i]);
             if (text == NULL)
                 continue; // unreadable file: keep it, try the next one
-            if (cache_post_note(endpoint, token, text))
-                unlink(files[i]); // uploaded: drop from the cache
+            char *dir = g_path_get_dirname(files[i]);
+            GPtrArray *used = g_ptr_array_new_with_free_func(g_free);
+            char *rewritten = NULL;
+            if (cache_rewrite_images(dir, text, base_url, token, &rewritten, used) &&
+                cache_post_note(endpoint, token, rewritten)) {
+                unlink(files[i]); // uploaded: drop note and its images
+                for (guint j = 0; j < used->len; j++)
+                    unlink(g_ptr_array_index(used, j));
+            }
+            g_free(rewritten);
+            g_ptr_array_free(used, TRUE);
+            g_free(dir);
             free(text);
         }
+        g_free(base_url);
         g_strfreev(files);
     }
     pthread_mutex_unlock(&flush_mutex);
