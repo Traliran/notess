@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Traliran
+
 CC      ?= gcc
 TARGET  := notess
 SRC     := main.c cache.c image.c
